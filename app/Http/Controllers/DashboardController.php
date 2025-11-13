@@ -5,17 +5,18 @@ namespace App\Http\Controllers;
 use Illuminate\Http\Request;
 use App\Models\Upload;
 use App\Jobs\UploadCSV;
+use Illuminate\Support\Facades\Log;
 
 class DashboardController extends Controller
 {
     public function dashboard()
     {
-        return view('dashboard'); 
+        return view('dashboard');
     }
 
     public function uploadList()
     {
-        $uploads = Upload::latest()->take(50)->get();
+        $uploads = Upload::orderBy('created_at', 'desc')->take(50)->get();
 
         return response()->json([
             'data' => $uploads
@@ -24,19 +25,31 @@ class DashboardController extends Controller
 
     public function uploads(Request $request)
     {
-        $request->validate([
-            'file' => 'required|file|mimes:csv,txt',
-        ]);
+        if (!$request->hasFile('file') || !$request->file('file')->isValid()) {
+            return response()->json([
+                'error' => 'No valid file uploaded.'
+            ], 400);
+        }
 
         $file = $request->file('file');
         $originalName = $file->getClientOriginalName();
+        $ext = strtolower($file->getClientOriginalExtension());
+        $mime = $file->getMimeType();
 
+        Log::info("Uploading file: $originalName ($mime)");
+
+        $filenameOnly = pathinfo($originalName, PATHINFO_FILENAME);
+        $safeName = preg_replace('/[^a-zA-Z0-9_-]/', '_', $filenameOnly);
+        $finalName = time() . '_' . $safeName . '.' . $ext;
+
+        // checksum
         $contents = file_get_contents($file->getRealPath());
         $checksum = hash('sha256', $contents);
 
-        $path = $file->store('uploads');
+        $path = $file->storeAs('uploads', $finalName, 'public');
+        Log::info("Stored file: $path");
 
-        $upload = Upload::firstOrCreate(
+        $upload = Upload::updateOrCreate(
             ['checksum' => $checksum],
             [
                 'original_name' => $originalName,
@@ -46,9 +59,13 @@ class DashboardController extends Controller
             ]
         );
 
-        if ($upload->status !== 'completed') {
-            $upload->update(['path' => $path, 'status' => 'pending']);
-            UploadCSV::dispatch($upload);
+        Log::info("Upload record ID {$upload->id}, status: {$upload->status}");
+
+        if ($upload->status != 'completed') {
+            UploadCSV::dispatch($upload->id);
+            Log::info("Job dispatched with upload ID {$upload->id}");
+        } else {
+            Log::info("Upload already completed");
         }
 
         return response()->json([
